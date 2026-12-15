@@ -1,0 +1,143 @@
+name: Build Heni
+
+on:
+  workflow_dispatch:
+    inputs:
+      runner:
+        description: "Runner macOS (macos-14/macos-13 đã bị GitHub gỡ, đừng dùng)"
+        required: false
+        default: "macos-15-intel"
+        type: choice
+        options:
+          - macos-15-intel
+          - macos-26-intel
+          - macos-15
+          - macos-26
+          - macos-latest
+  push:
+    branches: [ main, master ]
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  build:
+    # GitHub đã bỏ macos-13 / macos-14. Hiện chỉ còn:
+    #   Intel : macos-15-intel, macos-26-intel
+    #   arm64 : macos-15, macos-26, macos-latest
+    # Build app iOS arm64 trên Mac Intel vẫn ra đúng arm64 (cross-compile).
+    runs-on: ${{ github.event.inputs.runner || 'macos-15-intel' }}
+    timeout-minutes: 60
+
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Runner info
+        run: |
+          set -x
+          sw_vers || true
+          uname -m
+          xcodebuild -version || true
+          xcode-select -p || true
+          clang --version || true
+          make --version 2>&1 | head -n 1 || true
+
+      - name: Setup Theos + iOS SDK
+        run: |
+          set -euo pipefail
+          THEOS="$RUNNER_TEMP/theos"
+          echo "THEOS=$THEOS" >> "$GITHUB_ENV"
+          echo "$THEOS/bin" >> "$GITHUB_PATH"
+
+          git clone --recursive --depth 1 https://github.com/theos/theos.git "$THEOS"
+          mkdir -p "$THEOS/sdks"
+
+          git clone --depth 1 --filter=blob:none --sparse https://github.com/theos/sdks.git "$RUNNER_TEMP/sdks-src"
+          cd "$RUNNER_TEMP/sdks-src"
+          SDK=""
+          for c in iPhoneOS16.5.sdk iPhoneOS15.6.sdk; do
+            if git sparse-checkout set "$c" >/dev/null 2>&1 && [ -d "$c" ]; then SDK="$c"; break; fi
+          done
+          if [ -z "$SDK" ]; then
+            git sparse-checkout disable >/dev/null 2>&1 || true
+            SDK="$(ls -d iPhoneOS*.sdk 2>/dev/null | sort -V | head -n 1)"
+          fi
+          if [ -z "$SDK" ]; then echo "!! không lấy được iOS SDK"; exit 1; fi
+          echo "Using SDK: $SDK"
+          cp -R "$SDK" "$THEOS/sdks/"
+          ls "$THEOS/sdks"
+
+          if [ ! -x "$THEOS/bin/ldid" ]; then
+            echo "ldid missing -> brew install ldid-procursus"
+            brew install ldid-procursus || true
+            if [ -n "$(command -v ldid || true)" ]; then
+              mkdir -p "$THEOS/bin"; ln -sf "$(command -v ldid)" "$THEOS/bin/ldid"
+            fi
+          fi
+          ls -l "$THEOS/bin/ldid" || true
+          "$THEOS/bin/ldid" -h 2>&1 | head -n 2 || true
+
+      - name: Build remote payloads (4 x 16KB)
+        run: |
+          chmod +x scripts/*.sh
+          bash scripts/build_remote.sh || {
+            echo "!! build_remote.sh lỗi — dùng 4 file .bin đã có sẵn trong build/remote/"
+            ls -l build/remote/
+          }
+
+      - name: Sanity check payload sections
+        run: |
+          set -euo pipefail
+          for f in autofire ghost playermodes silent; do
+            test -s "build/remote/$f.bin" || { echo "!! thiếu build/remote/$f.bin"; exit 1; }
+            printf "%s: %s bytes\n" "$f" "$(wc -c < build/remote/$f.bin)"
+          done
+
+      - name: Compile app with Theos
+        run: |
+          set -x
+          make clean || true
+          make FINALPACKAGE=1 ARCHS=arm64
+
+      - name: Package .tipa
+        run: |
+          set -euo pipefail
+          APP="$(find .theos -type d -name 'HENI.app' | head -n 1)"
+          if [ -z "$APP" ]; then echo "!! không tìm thấy HENI.app"; exit 1; fi
+          echo "App bundle: $APP"
+
+          rm -rf build/Payload
+          mkdir -p build/Payload
+          cp -R "$APP" build/Payload/HENI.app
+          find build/Payload -name '*.o' -delete 2>/dev/null || true
+          find build/Payload -name '*.d' -delete 2>/dev/null || true
+          chmod +x build/Payload/HENI.app/HENI
+
+          LDID="$(command -v ldid || true)"
+          [ -n "$LDID" ] || LDID="$THEOS/bin/ldid"
+          "$LDID" -SResources/entitlements.plist build/Payload/HENI.app/HENI
+
+          cd build
+          rm -f Heni.tipa
+          zip -qry Heni.tipa Payload
+
+      - name: Verify package
+        run: |
+          ls -l build/Heni.tipa
+          unzip -l build/Heni.tipa | sed -n '1,25p'
+          file build/Payload/HENI.app/HENI || true
+          unzip -p build/Heni.tipa Payload/HENI.app/Info.plist | grep -A1 CFBundleIdentifier || true
+
+      - name: Upload artifact
+        uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: Heni-tipa
+          path: build/Heni.tipa
+          if-no-files-found: warn
+          retention-days: 30
